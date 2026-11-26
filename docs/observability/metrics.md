@@ -61,6 +61,8 @@ The deprecated collectors are then unregistered at startup and `skyhook_*` disap
     * `package_name` : The name of the package
     * `package_version`: The version of the package
 
+Package metrics are reported only for the package versions in the NodeWright's spec. When the spec moves a package to another version or drops it, the next reconcile removes the series of the version it left, so a query that sums over `package_version` counts each node once.
+
 ## Reconcile Pass Metrics
 
  * `nodewright_pass_write_errors_total` : Counter of reboot-tracking writes a reconcile pass could not persist. The pass leaves the affected node out, continues for the other nodes, and retries soon. A rising rate means the apiserver is refusing or timing out these writes. Tags:
@@ -112,7 +114,9 @@ These metrics track the rollout progress and health of compartments defined in a
     * `compartment_name` : The name of the compartment
     * `strategy` : The rollout strategy type
 
-Note: When a NodeWright is deleted all metrics for that NodeWright are no longer reported.
+Rollout metrics are reported only for the NodeWright's current compartments, under its current policy and strategy. When a compartment leaves the DeploymentPolicy, or the NodeWright moves to another policy or strategy, the next reconcile removes the series it left.
+
+Note: When a NodeWright is deleted, every series labelled with its name is removed, including those of earlier package versions and compartments.
 
 ## Testing
 

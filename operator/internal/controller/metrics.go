@@ -20,11 +20,13 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/NVIDIA/nodewright/operator/api/nodewright/v1alpha1"
 	"github.com/NVIDIA/nodewright/operator/internal/wrapper"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -70,9 +72,11 @@ const (
 type dualGaugeVec struct {
 	// name is the unprefixed base name, e.g. "node_status_count". The two exported
 	// series are legacyMetricPrefix+name and metricPrefix+name.
-	name    string
-	legacy  *prometheus.GaugeVec
-	current *prometheus.GaugeVec
+	name string
+	// extraLabels are the label keys after the CR-name label, in order.
+	extraLabels []string
+	legacy      *prometheus.GaugeVec
+	current     *prometheus.GaugeVec
 }
 
 // newDualGaugeVec builds both halves from an unprefixed base name (e.g.
@@ -80,7 +84,8 @@ type dualGaugeVec struct {
 // and is the only label whose key differs between the two halves.
 func newDualGaugeVec(name, help string, extraLabels ...string) *dualGaugeVec {
 	return &dualGaugeVec{
-		name: name,
+		name:        name,
+		extraLabels: extraLabels,
 		legacy: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: legacyMetricPrefix + name,
@@ -130,6 +135,52 @@ func (d *dualGaugeVec) Set(value float64, labelValues ...string) {
 func (d *dualGaugeVec) Delete(labelValues ...string) {
 	d.legacy.DeleteLabelValues(labelValues...)
 	d.current.DeleteLabelValues(labelValues...)
+}
+
+// deleteNodeWright drops every series of one NodeWright from both halves,
+// whatever its other labels.
+func (d *dualGaugeVec) deleteNodeWright(name string) {
+	d.legacy.DeletePartialMatch(prometheus.Labels{labelSkyhookName: name})
+	d.current.DeletePartialMatch(prometheus.Labels{labelNodeWrightName: name})
+}
+
+// deleteStaleSeries drops, from both halves, every series of one NodeWright
+// whose labels current returns false for.
+func (d *dualGaugeVec) deleteStaleSeries(name string, current func(prometheus.Labels) bool) {
+	// The current half is the one read because it holds every series: the legacy
+	// half mirrors it while enabled and is empty once disabled.
+	collected := make(chan prometheus.Metric)
+	go func() {
+		d.current.Collect(collected)
+		close(collected)
+	}()
+
+	// Collect holds the vector's lock until it has sent every series, so the
+	// deletes wait until the channel is drained.
+	var stale [][]string
+	for m := range collected {
+		var series dto.Metric
+		if err := m.Write(&series); err != nil {
+			continue
+		}
+		labels := make(prometheus.Labels, len(series.GetLabel()))
+		for _, pair := range series.GetLabel() {
+			labels[pair.GetName()] = pair.GetValue()
+		}
+		if labels[labelNodeWrightName] != name || current(labels) {
+			continue
+		}
+		values := make([]string, 0, 1+len(d.extraLabels))
+		values = append(values, name)
+		for _, key := range d.extraLabels {
+			values = append(values, labels[key])
+		}
+		stale = append(stale, values)
+	}
+
+	for _, values := range stale {
+		d.Delete(values...)
+	}
 }
 
 func (d *dualGaugeVec) collectors() []prometheus.Collector {
@@ -246,25 +297,9 @@ var (
 func zeroOutSkyhookMetrics(skyhook SkyhookNodes) {
 	skyhookName := skyhook.GetSkyhook().Name
 
-	// Clean up node status metrics
-	for _, status := range v1alpha1.Statuses {
-		nodewright_node_status_count.Delete(skyhookName, string(status))
+	for _, m := range allMetrics {
+		m.deleteNodeWright(skyhookName)
 	}
-
-	// Clean up target count metric
-	nodewright_node_target_count.Delete(skyhookName)
-
-	// Clean up skyhook state metrics
-	for _, status := range v1alpha1.Statuses {
-		nodewright_status.Delete(skyhookName, string(status))
-	}
-
-	for _, _package := range skyhook.GetSkyhook().Spec.Packages {
-		zeroOutSkyhookPackageMetrics(skyhook.GetSkyhook().Name, _package.Name, _package.Version)
-	}
-
-	// Clean up all rollout metrics for this skyhook
-	zeroOutSkyhookRolloutMetrics(skyhook)
 
 	for _, write := range passWriteErrorKinds {
 		nodewrightPassWriteErrors.DeleteLabelValues(skyhookName, write)
@@ -335,40 +370,40 @@ func SetNodeTargetCountMetrics(skyhookName string, count float64) {
 	nodewright_node_target_count.Set(count, skyhookName)
 }
 
-// zeroOutRolloutMetricsForCompartment removes rollout metrics for a specific compartment
-func zeroOutRolloutMetricsForCompartment(skyhookName, policyName, compartmentName, strategy string) {
-	nodewright_rollout_matched_nodes.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_ceiling.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_in_progress.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_completed.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_progress_percent.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_current_batch.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_consecutive_failures.Delete(skyhookName, policyName, compartmentName, strategy)
-	nodewright_rollout_should_stop.Delete(skyhookName, policyName, compartmentName, strategy)
-}
+// deleteStaleSkyhookMetrics removes the package and rollout series of a
+// NodeWright that its spec no longer describes: package versions it has moved
+// off, and compartments, policies or strategies it no longer uses.
+func deleteStaleSkyhookMetrics(skyhook SkyhookNodes) {
+	nw := skyhook.GetSkyhook()
 
-// zeroOutSkyhookRolloutMetrics removes all rollout metrics for a skyhook
-// This is called when a Skyhook is deleted
-func zeroOutSkyhookRolloutMetrics(skyhook SkyhookNodes) {
-	// Get the policy name from the skyhook spec
-	policyName := skyhook.GetSkyhook().Spec.DeploymentPolicy
+	packagesInSpec := make(map[string]bool, len(nw.Spec.Packages))
+	for _, pkg := range nw.Spec.Packages {
+		packagesInSpec[pkg.GetUniqueName()] = true
+	}
+	isPackageInSpec := func(labels prometheus.Labels) bool {
+		ref := v1alpha1.PackageRef{Name: labels[labelPackageName], Version: labels[labelPackageVersion]}
+		return packagesInSpec[ref.GetUniqueName()]
+	}
+
+	policyName := nw.Spec.DeploymentPolicy
 	if policyName == "" {
 		policyName = LegacyPolicyName
 	}
-
-	// Clean up metrics for all compartments
+	strategies := make(map[string]string, len(skyhook.GetCompartments()))
 	for compartmentName, compartment := range skyhook.GetCompartments() {
-		strategy := getStrategyType(compartment)
-		zeroOutRolloutMetricsForCompartment(skyhook.GetSkyhook().Name, policyName, compartmentName, strategy)
+		strategies[compartmentName] = getStrategyType(compartment)
+	}
+	isCompartmentInPolicy := func(labels prometheus.Labels) bool {
+		strategy, ok := strategies[labels[labelCompartmentName]]
+		return ok && labels[labelPolicyName] == policyName && labels[labelStrategy] == strategy
 	}
 
-	// Also clean up metrics from CompartmentStatuses in case compartments were removed
-	if skyhook.GetSkyhook().Status.CompartmentStatuses != nil {
-		for compartmentName := range skyhook.GetSkyhook().Status.CompartmentStatuses {
-			// We don't have the exact strategy here, so we'll need to try to delete with all possible strategy types
-			for _, strategyType := range []string{"fixed", "linear", "exponential", "unknown"} {
-				zeroOutRolloutMetricsForCompartment(skyhook.GetSkyhook().Name, policyName, compartmentName, strategyType)
-			}
+	for _, m := range allMetrics {
+		switch {
+		case slices.Contains(m.extraLabels, labelPackageVersion):
+			m.deleteStaleSeries(nw.Name, isPackageInSpec)
+		case slices.Contains(m.extraLabels, labelCompartmentName):
+			m.deleteStaleSeries(nw.Name, isCompartmentInPolicy)
 		}
 	}
 }

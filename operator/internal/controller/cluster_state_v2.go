@@ -1920,11 +1920,17 @@ func setAllMetrics(
 	// Set package state and stage metrics
 	for _package, versions := range packageStateStageCounts {
 		for version, states := range versions {
+			stageCounts := make(map[v1alpha1.Stage]int)
 			for state, stages := range states {
+				stateCount := 0
 				for stage, count := range stages {
-					SetPackageStateMetrics(skyhookName, _package, version, state, float64(count))
-					SetPackageStageMetrics(skyhookName, _package, version, stage, float64(count))
+					stateCount += count
+					stageCounts[stage] += count
 				}
+				SetPackageStateMetrics(skyhookName, _package, version, state, float64(stateCount))
+			}
+			for stage, count := range stageCounts {
+				SetPackageStageMetrics(skyhookName, _package, version, stage, float64(count))
 			}
 		}
 	}
@@ -1950,6 +1956,10 @@ func setAllMetrics(
 			}
 		}
 	}
+
+	// Deleted after the current series are set, so a scrape never sees a current
+	// series missing.
+	deleteStaleSkyhookMetrics(skyhook)
 }
 
 // cleanupNodeMap removes nodes from the given map that no longer exist in currentNodes
